@@ -42,7 +42,10 @@ function toObjectId(id) {
   return new ObjectId(id);
 }
 
-// JWT Verification Middleware
+function normalizeText(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
 function verifyToken(req, res, next) {
   const authHeader = req.headers.authorization || "";
   if (!authHeader.startsWith("Bearer ")) {
@@ -55,7 +58,9 @@ function verifyToken(req, res, next) {
     req.decoded = decoded;
     next();
   } catch (_err) {
-    return res.status(401).json({ message: "Unauthorized: Invalid or expired token" });
+    return res
+      .status(401)
+      .json({ message: "Unauthorized: Invalid or expired token" });
   }
 }
 
@@ -63,21 +68,23 @@ app.get("/", (_req, res) => {
   res.json({ status: "IdeaVault API running", dbReady });
 });
 
-// Generate JWT token on Email/Password or Google login
 app.post("/api/jwt", (req, res) => {
-  const { email, name } = req.body || {};
+  const email = normalizeText(req.body?.email);
+  const name = normalizeText(req.body?.name) || "Member";
+
   if (!email) {
-    return res.status(400).json({ message: "Email is required to generate token" });
+    return res
+      .status(400)
+      .json({ message: "Email is required to generate token" });
   }
 
-  const token = jwt.sign({ email, name: name || "Member" }, JWT_SECRET, {
+  const token = jwt.sign({ email, name }, JWT_SECRET, {
     expiresIn: "7d",
   });
 
   res.json({ token });
 });
 
-// Trending Algorithm (Likes + Comments Activity + Recency, $limit: 6)
 app.get("/api/ideas/trending", async (_req, res) => {
   if (!dbReady || !ideasCollection) return res.json([]);
   try {
@@ -104,7 +111,6 @@ app.get("/api/ideas/trending", async (_req, res) => {
   }
 });
 
-// All ideas: Title $regex search + Category filter + Date range ($gte, $lte)
 app.get("/api/ideas", async (req, res) => {
   if (!dbReady || !ideasCollection) return res.json([]);
   try {
@@ -120,27 +126,30 @@ app.get("/api/ideas", async (req, res) => {
     const query = {};
 
     if (category && category !== "All") {
-      query.category = category;
+      query.category = normalizeText(category);
     }
 
     if (authorEmail) {
-      query.authorEmail = authorEmail;
+      query.authorEmail = normalizeText(authorEmail);
     }
 
-    // Case-insensitive search by idea title using $regex
-    if (search.trim()) {
-      const escaped = search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const cleanSearch = normalizeText(search);
+    if (cleanSearch) {
+      const escaped = cleanSearch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       query.title = { $regex: escaped, $options: "i" };
     }
 
-    // Date range filter ($gte, $lte)
     if (startDate || endDate) {
       query.createdAt = {};
       if (startDate) {
-        query.createdAt.$gte = new Date(`${startDate}T00:00:00.000Z`).toISOString();
+        query.createdAt.$gte = new Date(
+          `${startDate}T00:00:00.000Z`
+        ).toISOString();
       }
       if (endDate) {
-        query.createdAt.$lte = new Date(`${endDate}T23:59:59.999Z`).toISOString();
+        query.createdAt.$lte = new Date(
+          `${endDate}T23:59:59.999Z`
+        ).toISOString();
       }
     }
 
@@ -156,7 +165,6 @@ app.get("/api/ideas", async (req, res) => {
   }
 });
 
-// Single idea details + comments (Protected)
 app.get("/api/ideas/:id", verifyToken, async (req, res) => {
   if (!dbReady || !ideasCollection || !commentsCollection) {
     return res.status(503).json({ message: "Database not connected" });
@@ -180,7 +188,6 @@ app.get("/api/ideas/:id", verifyToken, async (req, res) => {
   }
 });
 
-// Create idea (Protected)
 app.post("/api/ideas", verifyToken, async (req, res) => {
   if (!dbReady || !ideasCollection) {
     return res.status(503).json({ message: "Database not connected" });
@@ -201,31 +208,35 @@ app.post("/api/ideas", verifyToken, async (req, res) => {
       authorPhoto,
     } = req.body;
 
-    if (!title?.trim() || !shortDescription?.trim() || !category?.trim()) {
+    const cleanTitle = normalizeText(title);
+    const cleanShortDesc = normalizeText(shortDescription);
+    const cleanCategory = normalizeText(category);
+
+    if (!cleanTitle || !cleanShortDesc || !cleanCategory) {
       return res.status(400).json({ message: "Required fields are missing" });
     }
 
     const parsedTags = Array.isArray(tags)
-      ? tags
+      ? tags.map((t) => normalizeText(t)).filter(Boolean)
       : String(tags || "")
           .split(",")
-          .map((t) => t.trim())
+          .map((t) => normalizeText(t))
           .filter(Boolean);
 
     const doc = {
-      title: title.trim(),
-      shortDescription: shortDescription.trim(),
-      detailedDescription: (detailedDescription || "").trim(),
-      category: category.trim(),
+      title: cleanTitle,
+      shortDescription: cleanShortDesc,
+      detailedDescription: normalizeText(detailedDescription),
+      category: cleanCategory,
       tags: parsedTags,
-      imageURL: (imageURL || "").trim(),
+      imageURL: normalizeText(imageURL),
       estimatedBudget: estimatedBudget ? Number(estimatedBudget) : null,
-      targetAudience: (targetAudience || "").trim(),
-      problemStatement: (problemStatement || "").trim(),
-      proposedSolution: (proposedSolution || "").trim(),
-      authorName: authorName || req.decoded.name || "Builder",
+      targetAudience: normalizeText(targetAudience),
+      problemStatement: normalizeText(problemStatement),
+      proposedSolution: normalizeText(proposedSolution),
+      authorName: normalizeText(authorName) || req.decoded.name || "Builder",
       authorEmail: req.decoded.email,
-      authorPhoto: authorPhoto || "",
+      authorPhoto: normalizeText(authorPhoto),
       upvotes: 0,
       commentsCount: 0,
       createdAt: new Date().toISOString(),
@@ -240,7 +251,6 @@ app.post("/api/ideas", verifyToken, async (req, res) => {
   }
 });
 
-// Update idea (Protected, owner only)
 app.patch("/api/ideas/:id", verifyToken, async (req, res) => {
   if (!dbReady || !ideasCollection) {
     return res.status(503).json({ message: "Database not connected" });
@@ -276,18 +286,16 @@ app.patch("/api/ideas/:id", verifyToken, async (req, res) => {
             ? req.body[field] === "" || req.body[field] === null
               ? null
               : Number(req.body[field])
-            : typeof req.body[field] === "string"
-              ? req.body[field].trim()
-              : req.body[field];
+            : normalizeText(req.body[field]);
       }
     }
 
     if (req.body.tags !== undefined) {
       updates.tags = Array.isArray(req.body.tags)
-        ? req.body.tags
+        ? req.body.tags.map((t) => normalizeText(t)).filter(Boolean)
         : String(req.body.tags)
             .split(",")
-            .map((t) => t.trim())
+            .map((t) => normalizeText(t))
             .filter(Boolean);
     }
 
@@ -300,9 +308,13 @@ app.patch("/api/ideas/:id", verifyToken, async (req, res) => {
   }
 });
 
-// Delete idea (Protected, owner only)
 app.delete("/api/ideas/:id", verifyToken, async (req, res) => {
-  if (!dbReady || !ideasCollection || !commentsCollection || !bookmarksCollection) {
+  if (
+    !dbReady ||
+    !ideasCollection ||
+    !commentsCollection ||
+    !bookmarksCollection
+  ) {
     return res.status(503).json({ message: "Database not connected" });
   }
   try {
@@ -326,7 +338,6 @@ app.delete("/api/ideas/:id", verifyToken, async (req, res) => {
   }
 });
 
-// Upvote idea (Protected)
 app.patch("/api/ideas/:id/upvote", verifyToken, async (req, res) => {
   if (!dbReady || !ideasCollection) {
     return res.status(503).json({ message: "Database not connected" });
@@ -344,7 +355,6 @@ app.patch("/api/ideas/:id/upvote", verifyToken, async (req, res) => {
   }
 });
 
-// Add comment (Protected)
 app.post("/api/ideas/:id/comments", verifyToken, async (req, res) => {
   if (!dbReady || !ideasCollection || !commentsCollection) {
     return res.status(503).json({ message: "Database not connected" });
@@ -356,8 +366,8 @@ app.post("/api/ideas/:id/comments", verifyToken, async (req, res) => {
     const idea = await ideasCollection.findOne({ _id: oid });
     if (!idea) return res.status(404).json({ message: "Idea not found" });
 
-    const { text, userName } = req.body;
-    if (!text?.trim()) {
+    const cleanText = normalizeText(req.body?.text);
+    if (!cleanText) {
       return res.status(400).json({ message: "Comment text is required" });
     }
 
@@ -365,8 +375,8 @@ app.post("/api/ideas/:id/comments", verifyToken, async (req, res) => {
       ideaId: req.params.id,
       ideaTitle: idea.title,
       ideaCategory: idea.category,
-      text: text.trim(),
-      userName: userName || req.decoded.name || "Member",
+      text: cleanText,
+      userName: normalizeText(req.body?.userName) || req.decoded.name || "Member",
       userEmail: req.decoded.email,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -382,7 +392,6 @@ app.post("/api/ideas/:id/comments", verifyToken, async (req, res) => {
   }
 });
 
-// Edit own comment (Protected)
 app.patch("/api/comments/:commentId", verifyToken, async (req, res) => {
   if (!dbReady || !commentsCollection) {
     return res.status(503).json({ message: "Database not connected" });
@@ -395,16 +404,19 @@ app.patch("/api/comments/:commentId", verifyToken, async (req, res) => {
     if (!existing) return res.status(404).json({ message: "Comment not found" });
 
     if (existing.userEmail !== req.decoded.email) {
-      return res.status(403).json({ message: "You can only edit your own comment" });
+      return res
+        .status(403)
+        .json({ message: "You can only edit your own comment" });
     }
 
-    if (!req.body.text?.trim()) {
+    const cleanText = normalizeText(req.body?.text);
+    if (!cleanText) {
       return res.status(400).json({ message: "Comment text cannot be empty" });
     }
 
     await commentsCollection.updateOne(
       { _id: cid },
-      { $set: { text: req.body.text.trim(), updatedAt: new Date().toISOString() } }
+      { $set: { text: cleanText, updatedAt: new Date().toISOString() } }
     );
 
     const updated = await commentsCollection.findOne({ _id: cid });
@@ -415,7 +427,6 @@ app.patch("/api/comments/:commentId", verifyToken, async (req, res) => {
   }
 });
 
-// Delete own comment (Protected)
 app.delete("/api/comments/:commentId", verifyToken, async (req, res) => {
   if (!dbReady || !ideasCollection || !commentsCollection) {
     return res.status(503).json({ message: "Database not connected" });
@@ -428,7 +439,9 @@ app.delete("/api/comments/:commentId", verifyToken, async (req, res) => {
     if (!existing) return res.status(404).json({ message: "Comment not found" });
 
     if (existing.userEmail !== req.decoded.email) {
-      return res.status(403).json({ message: "You can only delete your own comment" });
+      return res
+        .status(403)
+        .json({ message: "You can only delete your own comment" });
     }
 
     await commentsCollection.deleteOne({ _id: cid });
@@ -448,7 +461,6 @@ app.delete("/api/comments/:commentId", verifyToken, async (req, res) => {
   }
 });
 
-// Bookmark System (Protected)
 app.get("/api/bookmarks", verifyToken, async (req, res) => {
   if (!dbReady || !bookmarksCollection || !ideasCollection) {
     return res.json([]);
@@ -476,7 +488,7 @@ app.post("/api/bookmarks/toggle", verifyToken, async (req, res) => {
     return res.status(503).json({ message: "Database not connected" });
   }
   try {
-    const { ideaId } = req.body || {};
+    const ideaId = normalizeText(req.body?.ideaId);
     if (!ideaId) return res.status(400).json({ message: "ideaId is required" });
 
     const query = { userEmail: req.decoded.email, ideaId };
@@ -498,9 +510,13 @@ app.post("/api/bookmarks/toggle", verifyToken, async (req, res) => {
   }
 });
 
-// User interactions (Protected)
 app.get("/api/interactions", verifyToken, async (req, res) => {
-  if (!dbReady || !ideasCollection || !commentsCollection || !bookmarksCollection) {
+  if (
+    !dbReady ||
+    !ideasCollection ||
+    !commentsCollection ||
+    !bookmarksCollection
+  ) {
     return res.json({ comments: [], commentedIdeas: [], bookmarkedIdeas: [] });
   }
   try {
