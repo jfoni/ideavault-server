@@ -6,7 +6,11 @@ require("dotenv").config();
 
 const app = express();
 const PORT = process.env.PORT || 5000;
-const JWT_SECRET = process.env.JWT_SECRET || "ideavault_fallback_secret_key";
+const JWT_SECRET =
+  process.env.ACCESS_TOKEN_SECRET ||
+  process.env.JWT_SECRET ||
+  "ideavault_fallback_secret_key";
+
 
 const corsOptions = {
   origin: true,
