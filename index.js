@@ -6,21 +6,9 @@ require("dotenv").config();
 
 const app = express();
 const PORT = process.env.PORT || 5000;
-const JWT_SECRET =
-  process.env.ACCESS_TOKEN_SECRET ||
-  process.env.JWT_SECRET ||
-  "ideavault_fallback_secret_key";
+const JWT_SECRET = process.env.JWT_SECRET || "ideavault_fallback_secret_key";
 
-
-const corsOptions = {
-  origin: true,
-  credentials: true,
-  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization"],
-};
-
-app.use(cors(corsOptions));
-app.options(/.*/, cors(corsOptions));
+app.use(cors());
 app.use(express.json());
 
 const uri = process.env.MONGODB_URI;
@@ -30,41 +18,24 @@ let ideasCollection = null;
 let commentsCollection = null;
 let bookmarksCollection = null;
 let dbReady = false;
-let dbConnectionPromise = null;
 
 async function connectDB() {
-  if (dbReady && ideasCollection && commentsCollection && bookmarksCollection) {
-    return;
-  }
   if (!client) {
     console.warn("MONGODB_URI missing in backend/.env");
     return;
   }
-  if (!dbConnectionPromise) {
-    dbConnectionPromise = (async () => {
-      try {
-        await client.connect();
-        const db = client.db(process.env.DB_NAME || "ideavault");
-        ideasCollection = db.collection("ideas");
-        commentsCollection = db.collection("comments");
-        bookmarksCollection = db.collection("bookmarks");
-        dbReady = true;
-        console.log("Connected to MongoDB");
-      } catch (err) {
-        dbConnectionPromise = null;
-        console.error("MongoDB connection failed:", err.message);
-      }
-    })();
+  try {
+    await client.connect();
+    const db = client.db(process.env.DB_NAME || "ideavault");
+    ideasCollection = db.collection("ideas");
+    commentsCollection = db.collection("comments");
+    bookmarksCollection = db.collection("bookmarks");
+    dbReady = true;
+    console.log("Connected to MongoDB");
+  } catch (err) {
+    console.error("MongoDB connection failed:", err.message);
   }
-  await dbConnectionPromise;
 }
-
-app.use(async (_req, _res, next) => {
-  if (!dbReady) {
-    await connectDB();
-  }
-  next();
-});
 
 function toObjectId(id) {
   if (!ObjectId.isValid(id)) return null;
@@ -588,12 +559,8 @@ app.get("/api/interactions", verifyToken, async (req, res) => {
   }
 });
 
-if (require.main === module) {
-  connectDB().finally(() => {
-    app.listen(PORT, () => {
-      console.log(`Server running on http://localhost:${PORT}`);
-    });
+connectDB().finally(() => {
+  app.listen(PORT, () => {
+    console.log(`Server running on http://localhost:${PORT}`);
   });
-}
-
-module.exports = app;
+});
