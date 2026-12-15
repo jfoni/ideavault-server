@@ -65,7 +65,12 @@ function verifyToken(req, res, next) {
 }
 
 app.get("/", (_req, res) => {
-  res.json({ status: "IdeaVault API running", dbReady });
+  res.json({
+    service: "IdeaVault API",
+    status: "running",
+    dbReady,
+    timestamp: new Date().toISOString(),
+  });
 });
 
 app.post("/api/jwt", (req, res) => {
