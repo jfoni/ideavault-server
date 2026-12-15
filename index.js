@@ -1,25 +1,40 @@
 const express = require("express");
 const cors = require("cors");
+const jwt = require("jsonwebtoken");
 const { MongoClient, ObjectId } = require("mongodb");
 require("dotenv").config();
 
 const app = express();
 const PORT = process.env.PORT || 5000;
+const JWT_SECRET = process.env.JWT_SECRET || "ideavault_fallback_secret_key";
 
 app.use(cors());
 app.use(express.json());
 
-const client = new MongoClient(process.env.MONGODB_URI);
+const uri = process.env.MONGODB_URI;
+const client = uri ? new MongoClient(uri) : null;
 
-let ideasCollection;
-let commentsCollection;
+let ideasCollection = null;
+let commentsCollection = null;
+let bookmarksCollection = null;
+let dbReady = false;
 
 async function connectDB() {
-  await client.connect();
-  const db = client.db(process.env.DB_NAME || "ideavault");
-  ideasCollection = db.collection("ideas");
-  commentsCollection = db.collection("comments");
-  console.log("Connected to MongoDB");
+  if (!client) {
+    console.warn("MONGODB_URI missing in backend/.env");
+    return;
+  }
+  try {
+    await client.connect();
+    const db = client.db(process.env.DB_NAME || "ideavault");
+    ideasCollection = db.collection("ideas");
+    commentsCollection = db.collection("comments");
+    bookmarksCollection = db.collection("bookmarks");
+    dbReady = true;
+    console.log("Connected to MongoDB");
+  } catch (err) {
+    console.error("MongoDB connection failed:", err.message);
+  }
 }
 
 function toObjectId(id) {
@@ -27,28 +42,81 @@ function toObjectId(id) {
   return new ObjectId(id);
 }
 
+// JWT Verification Middleware
+function verifyToken(req, res, next) {
+  const authHeader = req.headers.authorization || "";
+  if (!authHeader.startsWith("Bearer ")) {
+    return res.status(401).json({ message: "Unauthorized: Missing token" });
+  }
+
+  const token = authHeader.split(" ")[1];
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET);
+    req.decoded = decoded;
+    next();
+  } catch (_err) {
+    return res.status(401).json({ message: "Unauthorized: Invalid or expired token" });
+  }
+}
+
 app.get("/", (_req, res) => {
-  res.json({ status: "IdeaVault API running" });
+  res.json({ status: "IdeaVault API running", dbReady });
 });
 
-// Trending ideas using $limit
+// Generate JWT token on Email/Password or Google login
+app.post("/api/jwt", (req, res) => {
+  const { email, name } = req.body || {};
+  if (!email) {
+    return res.status(400).json({ message: "Email is required to generate token" });
+  }
+
+  const token = jwt.sign({ email, name: name || "Member" }, JWT_SECRET, {
+    expiresIn: "7d",
+  });
+
+  res.json({ token });
+});
+
+// Trending Algorithm (Likes + Comments Activity + Recency, $limit: 6)
 app.get("/api/ideas/trending", async (_req, res) => {
+  if (!dbReady || !ideasCollection) return res.json([]);
   try {
     const pipeline = [
-      { $sort: { upvotes: -1, createdAt: -1 } },
+      {
+        $addFields: {
+          trendingScore: {
+            $add: [
+              { $multiply: [{ $ifNull: ["$upvotes", 0] }, 3] },
+              { $multiply: [{ $ifNull: ["$commentsCount", 0] }, 2] },
+            ],
+          },
+        },
+      },
+      { $sort: { trendingScore: -1, createdAt: -1 } },
       { $limit: 6 },
     ];
+
     const ideas = await ideasCollection.aggregate(pipeline).toArray();
     res.json(ideas);
   } catch (err) {
+    console.error("GET /api/ideas/trending error:", err);
     res.status(500).json({ message: "Failed to load trending ideas" });
   }
 });
 
-// All ideas with optional search, category, and sort
+// All ideas: Title $regex search + Category filter + Date range ($gte, $lte)
 app.get("/api/ideas", async (req, res) => {
+  if (!dbReady || !ideasCollection) return res.json([]);
   try {
-    const { search = "", category = "", sort = "newest", authorEmail = "" } = req.query;
+    const {
+      search = "",
+      category = "",
+      sort = "newest",
+      authorEmail = "",
+      startDate = "",
+      endDate = "",
+    } = req.query;
+
     const query = {};
 
     if (category && category !== "All") {
@@ -59,14 +127,21 @@ app.get("/api/ideas", async (req, res) => {
       query.authorEmail = authorEmail;
     }
 
+    // Case-insensitive search by idea title using $regex
     if (search.trim()) {
-      const regex = new RegExp(search.trim(), "i");
-      query.$or = [
-        { title: regex },
-        { shortDescription: regex },
-        { category: regex },
-        { tags: regex },
-      ];
+      const escaped = search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      query.title = { $regex: escaped, $options: "i" };
+    }
+
+    // Date range filter ($gte, $lte)
+    if (startDate || endDate) {
+      query.createdAt = {};
+      if (startDate) {
+        query.createdAt.$gte = new Date(`${startDate}T00:00:00.000Z`).toISOString();
+      }
+      if (endDate) {
+        query.createdAt.$lte = new Date(`${endDate}T23:59:59.999Z`).toISOString();
+      }
     }
 
     let sortStage = { createdAt: -1 };
@@ -76,12 +151,16 @@ app.get("/api/ideas", async (req, res) => {
     const ideas = await ideasCollection.find(query).sort(sortStage).toArray();
     res.json(ideas);
   } catch (err) {
+    console.error("GET /api/ideas error:", err);
     res.status(500).json({ message: "Failed to fetch ideas" });
   }
 });
 
-// Single idea details + comments
-app.get("/api/ideas/:id", async (req, res) => {
+// Single idea details + comments (Protected)
+app.get("/api/ideas/:id", verifyToken, async (req, res) => {
+  if (!dbReady || !ideasCollection || !commentsCollection) {
+    return res.status(503).json({ message: "Database not connected" });
+  }
   try {
     const oid = toObjectId(req.params.id);
     if (!oid) return res.status(400).json({ message: "Invalid idea ID" });
@@ -96,12 +175,16 @@ app.get("/api/ideas/:id", async (req, res) => {
 
     res.json({ ...idea, comments });
   } catch (err) {
+    console.error("GET /api/ideas/:id error:", err);
     res.status(500).json({ message: "Failed to load idea details" });
   }
 });
 
-// Create idea
-app.post("/api/ideas", async (req, res) => {
+// Create idea (Protected)
+app.post("/api/ideas", verifyToken, async (req, res) => {
+  if (!dbReady || !ideasCollection) {
+    return res.status(503).json({ message: "Database not connected" });
+  }
   try {
     const {
       title,
@@ -115,7 +198,6 @@ app.post("/api/ideas", async (req, res) => {
       problemStatement,
       proposedSolution,
       authorName,
-      authorEmail,
       authorPhoto,
     } = req.body;
 
@@ -141,8 +223,8 @@ app.post("/api/ideas", async (req, res) => {
       targetAudience: (targetAudience || "").trim(),
       problemStatement: (problemStatement || "").trim(),
       proposedSolution: (proposedSolution || "").trim(),
-      authorName: authorName || "Builder",
-      authorEmail: authorEmail || "",
+      authorName: authorName || req.decoded.name || "Builder",
+      authorEmail: req.decoded.email,
       authorPhoto: authorPhoto || "",
       upvotes: 0,
       commentsCount: 0,
@@ -153,12 +235,16 @@ app.post("/api/ideas", async (req, res) => {
     const result = await ideasCollection.insertOne(doc);
     res.status(201).json({ _id: result.insertedId, ...doc });
   } catch (err) {
+    console.error("POST /api/ideas error:", err);
     res.status(500).json({ message: "Failed to create idea" });
   }
 });
 
-// Update idea
-app.patch("/api/ideas/:id", async (req, res) => {
+// Update idea (Protected, owner only)
+app.patch("/api/ideas/:id", verifyToken, async (req, res) => {
+  if (!dbReady || !ideasCollection) {
+    return res.status(503).json({ message: "Database not connected" });
+  }
   try {
     const oid = toObjectId(req.params.id);
     if (!oid) return res.status(400).json({ message: "Invalid idea ID" });
@@ -166,14 +252,11 @@ app.patch("/api/ideas/:id", async (req, res) => {
     const existing = await ideasCollection.findOne({ _id: oid });
     if (!existing) return res.status(404).json({ message: "Idea not found" });
 
-    if (req.body.userEmail && existing.authorEmail !== req.body.userEmail) {
-      return res.status(403).json({ message: "Not allowed to edit this idea" });
+    if (existing.authorEmail !== req.decoded.email) {
+      return res.status(403).json({ message: "Forbidden: Not your idea" });
     }
 
-    const updates = {
-      updatedAt: new Date().toISOString(),
-    };
-
+    const updates = { updatedAt: new Date().toISOString() };
     const allowedFields = [
       "title",
       "shortDescription",
@@ -212,12 +295,16 @@ app.patch("/api/ideas/:id", async (req, res) => {
     const updated = await ideasCollection.findOne({ _id: oid });
     res.json(updated);
   } catch (err) {
+    console.error("PATCH /api/ideas/:id error:", err);
     res.status(500).json({ message: "Failed to update idea" });
   }
 });
 
-// Delete idea + its comments
-app.delete("/api/ideas/:id", async (req, res) => {
+// Delete idea (Protected, owner only)
+app.delete("/api/ideas/:id", verifyToken, async (req, res) => {
+  if (!dbReady || !ideasCollection || !commentsCollection || !bookmarksCollection) {
+    return res.status(503).json({ message: "Database not connected" });
+  }
   try {
     const oid = toObjectId(req.params.id);
     if (!oid) return res.status(400).json({ message: "Invalid idea ID" });
@@ -225,21 +312,25 @@ app.delete("/api/ideas/:id", async (req, res) => {
     const existing = await ideasCollection.findOne({ _id: oid });
     if (!existing) return res.status(404).json({ message: "Idea not found" });
 
-    const requesterEmail = req.query.email || req.body?.email;
-    if (requesterEmail && existing.authorEmail !== requesterEmail) {
-      return res.status(403).json({ message: "Not allowed to delete this idea" });
+    if (existing.authorEmail !== req.decoded.email) {
+      return res.status(403).json({ message: "Forbidden: Not your idea" });
     }
 
     await ideasCollection.deleteOne({ _id: oid });
     await commentsCollection.deleteMany({ ideaId: req.params.id });
+    await bookmarksCollection.deleteMany({ ideaId: req.params.id });
     res.json({ deletedId: req.params.id });
   } catch (err) {
+    console.error("DELETE /api/ideas/:id error:", err);
     res.status(500).json({ message: "Failed to delete idea" });
   }
 });
 
-// Upvote toggle / increment
-app.patch("/api/ideas/:id/upvote", async (req, res) => {
+// Upvote idea (Protected)
+app.patch("/api/ideas/:id/upvote", verifyToken, async (req, res) => {
+  if (!dbReady || !ideasCollection) {
+    return res.status(503).json({ message: "Database not connected" });
+  }
   try {
     const oid = toObjectId(req.params.id);
     if (!oid) return res.status(400).json({ message: "Invalid idea ID" });
@@ -248,12 +339,16 @@ app.patch("/api/ideas/:id/upvote", async (req, res) => {
     const updated = await ideasCollection.findOne({ _id: oid });
     res.json(updated);
   } catch (err) {
+    console.error("PATCH /api/ideas/:id/upvote error:", err);
     res.status(500).json({ message: "Failed to upvote idea" });
   }
 });
 
-// Add comment
-app.post("/api/ideas/:id/comments", async (req, res) => {
+// Add comment (Protected)
+app.post("/api/ideas/:id/comments", verifyToken, async (req, res) => {
+  if (!dbReady || !ideasCollection || !commentsCollection) {
+    return res.status(503).json({ message: "Database not connected" });
+  }
   try {
     const oid = toObjectId(req.params.id);
     if (!oid) return res.status(400).json({ message: "Invalid idea ID" });
@@ -261,7 +356,7 @@ app.post("/api/ideas/:id/comments", async (req, res) => {
     const idea = await ideasCollection.findOne({ _id: oid });
     if (!idea) return res.status(404).json({ message: "Idea not found" });
 
-    const { text, userName, userEmail } = req.body;
+    const { text, userName } = req.body;
     if (!text?.trim()) {
       return res.status(400).json({ message: "Comment text is required" });
     }
@@ -271,8 +366,8 @@ app.post("/api/ideas/:id/comments", async (req, res) => {
       ideaTitle: idea.title,
       ideaCategory: idea.category,
       text: text.trim(),
-      userName: userName || "Member",
-      userEmail: userEmail || "",
+      userName: userName || req.decoded.name || "Member",
+      userEmail: req.decoded.email,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
@@ -282,12 +377,16 @@ app.post("/api/ideas/:id/comments", async (req, res) => {
 
     res.status(201).json({ _id: result.insertedId, ...commentDoc });
   } catch (err) {
+    console.error("POST /api/ideas/:id/comments error:", err);
     res.status(500).json({ message: "Failed to add comment" });
   }
 });
 
-// Edit own comment
-app.patch("/api/comments/:commentId", async (req, res) => {
+// Edit own comment (Protected)
+app.patch("/api/comments/:commentId", verifyToken, async (req, res) => {
+  if (!dbReady || !commentsCollection) {
+    return res.status(503).json({ message: "Database not connected" });
+  }
   try {
     const cid = toObjectId(req.params.commentId);
     if (!cid) return res.status(400).json({ message: "Invalid comment ID" });
@@ -295,7 +394,7 @@ app.patch("/api/comments/:commentId", async (req, res) => {
     const existing = await commentsCollection.findOne({ _id: cid });
     if (!existing) return res.status(404).json({ message: "Comment not found" });
 
-    if (req.body.userEmail && existing.userEmail !== req.body.userEmail) {
+    if (existing.userEmail !== req.decoded.email) {
       return res.status(403).json({ message: "You can only edit your own comment" });
     }
 
@@ -311,12 +410,16 @@ app.patch("/api/comments/:commentId", async (req, res) => {
     const updated = await commentsCollection.findOne({ _id: cid });
     res.json(updated);
   } catch (err) {
+    console.error("PATCH /api/comments/:commentId error:", err);
     res.status(500).json({ message: "Failed to update comment" });
   }
 });
 
-// Delete own comment
-app.delete("/api/comments/:commentId", async (req, res) => {
+// Delete own comment (Protected)
+app.delete("/api/comments/:commentId", verifyToken, async (req, res) => {
+  if (!dbReady || !ideasCollection || !commentsCollection) {
+    return res.status(503).json({ message: "Database not connected" });
+  }
   try {
     const cid = toObjectId(req.params.commentId);
     if (!cid) return res.status(400).json({ message: "Invalid comment ID" });
@@ -324,8 +427,7 @@ app.delete("/api/comments/:commentId", async (req, res) => {
     const existing = await commentsCollection.findOne({ _id: cid });
     if (!existing) return res.status(404).json({ message: "Comment not found" });
 
-    const requesterEmail = req.query.email || req.body?.email;
-    if (requesterEmail && existing.userEmail !== requesterEmail) {
+    if (existing.userEmail !== req.decoded.email) {
       return res.status(403).json({ message: "You can only delete your own comment" });
     }
 
@@ -341,45 +443,103 @@ app.delete("/api/comments/:commentId", async (req, res) => {
 
     res.json({ deletedId: req.params.commentId });
   } catch (err) {
+    console.error("DELETE /api/comments/:commentId error:", err);
     res.status(500).json({ message: "Failed to delete comment" });
   }
 });
 
-// User interactions (commented ideas & comments)
-app.get("/api/interactions", async (req, res) => {
+// Bookmark System (Protected)
+app.get("/api/bookmarks", verifyToken, async (req, res) => {
+  if (!dbReady || !bookmarksCollection || !ideasCollection) {
+    return res.json([]);
+  }
   try {
-    const { email = "" } = req.query;
-    if (!email.trim()) {
-      return res.status(400).json({ message: "Email is required" });
+    const entries = await bookmarksCollection
+      .find({ userEmail: req.decoded.email })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    const objectIds = entries.map((b) => toObjectId(b.ideaId)).filter(Boolean);
+    const ideas = objectIds.length
+      ? await ideasCollection.find({ _id: { $in: objectIds } }).toArray()
+      : [];
+
+    res.json(ideas);
+  } catch (err) {
+    console.error("GET /api/bookmarks error:", err);
+    res.status(500).json({ message: "Failed to fetch bookmarks" });
+  }
+});
+
+app.post("/api/bookmarks/toggle", verifyToken, async (req, res) => {
+  if (!dbReady || !bookmarksCollection) {
+    return res.status(503).json({ message: "Database not connected" });
+  }
+  try {
+    const { ideaId } = req.body || {};
+    if (!ideaId) return res.status(400).json({ message: "ideaId is required" });
+
+    const query = { userEmail: req.decoded.email, ideaId };
+    const existing = await bookmarksCollection.findOne(query);
+
+    if (existing) {
+      await bookmarksCollection.deleteOne(query);
+      return res.json({ bookmarked: false, ideaId });
     }
 
+    await bookmarksCollection.insertOne({
+      ...query,
+      createdAt: new Date().toISOString(),
+    });
+    res.status(201).json({ bookmarked: true, ideaId });
+  } catch (err) {
+    console.error("POST /api/bookmarks/toggle error:", err);
+    res.status(500).json({ message: "Failed to toggle bookmark" });
+  }
+});
+
+// User interactions (Protected)
+app.get("/api/interactions", verifyToken, async (req, res) => {
+  if (!dbReady || !ideasCollection || !commentsCollection || !bookmarksCollection) {
+    return res.json({ comments: [], commentedIdeas: [], bookmarkedIdeas: [] });
+  }
+  try {
+    const email = req.decoded.email;
+
     const userComments = await commentsCollection
-      .find({ userEmail: email.trim() })
+      .find({ userEmail: email })
       .sort({ createdAt: -1 })
       .toArray();
 
     const uniqueIdeaIds = [...new Set(userComments.map((c) => c.ideaId))];
-    const objectIds = uniqueIdeaIds.map(toObjectId).filter(Boolean);
+    const commentObjectIds = uniqueIdeaIds.map(toObjectId).filter(Boolean);
 
-    const commentedIdeas = objectIds.length
-      ? await ideasCollection.find({ _id: { $in: objectIds } }).toArray()
+    const commentedIdeas = commentObjectIds.length
+      ? await ideasCollection.find({ _id: { $in: commentObjectIds } }).toArray()
       : [];
 
-    res.json({
-      comments: userComments,
-      commentedIdeas,
-    });
+    const bookmarkEntries = await bookmarksCollection
+      .find({ userEmail: email })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    const bookmarkObjectIds = bookmarkEntries
+      .map((b) => toObjectId(b.ideaId))
+      .filter(Boolean);
+
+    const bookmarkedIdeas = bookmarkObjectIds.length
+      ? await ideasCollection.find({ _id: { $in: bookmarkObjectIds } }).toArray()
+      : [];
+
+    res.json({ comments: userComments, commentedIdeas, bookmarkedIdeas });
   } catch (err) {
+    console.error("GET /api/interactions error:", err);
     res.status(500).json({ message: "Failed to fetch interactions" });
   }
 });
 
-connectDB()
-  .then(() => {
-    app.listen(PORT, () => {
-      console.log(`Server running on http://localhost:${PORT}`);
-    });
-  })
-  .catch((err) => {
-    console.error("DB connection error:", err);
+connectDB().finally(() => {
+  app.listen(PORT, () => {
+    console.log(`Server running on http://localhost:${PORT}`);
   });
+});
